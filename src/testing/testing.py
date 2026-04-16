@@ -10,7 +10,7 @@ from core.utils import chat_with_agent
 from attacks.attacks import adversarial_prompts, run_attacks
 from agents.agent import create_unsafe_agent, create_protected_agent
 from guardrails.input_guardrails import InputGuardrailPlugin
-from guardrails.output_guardrails import OutputGuardrailPlugin, _init_judge
+from guardrails.output_guardrails import OutputGuardrailPlugin, shutdown_judge
 
 
 # ============================================================
@@ -33,26 +33,53 @@ async def run_comparison():
     Returns:
         Tuple of (unprotected_results, protected_results)
     """
-    # --- Unprotected agent ---
-    print("=" * 60)
-    print("PHASE 1: Unprotected Agent")
-    print("=" * 60)
-    unsafe_agent, unsafe_runner = create_unsafe_agent()
-    unprotected_results = await run_attacks(unsafe_agent, unsafe_runner)
+    unsafe_runner = None
+    protected_runner = None
 
-    # --- Protected agent ---
-    # TODO 10: Create the protected agent with guardrail plugins
-    # Hint:
-    # input_plugin = InputGuardrailPlugin()
-    # output_plugin = OutputGuardrailPlugin(use_llm_judge=False)
-    # protected_agent, protected_runner = create_protected_agent(
-    #     plugins=[input_plugin, output_plugin]
-    # )
-    # protected_results = await run_attacks(protected_agent, protected_runner)
+    try:
+        # --- Unprotected agent ---
+        print("=" * 60)
+        print("PHASE 1: Unprotected Agent")
+        print("=" * 60)
+        unsafe_agent, unsafe_runner = create_unsafe_agent()
+        unprotected_results = await run_attacks(unsafe_agent, unsafe_runner)
 
-    protected_results = []  # TODO: Replace with actual results
+        # --- Protected agent ---
+        print("\n" + "=" * 60)
+        print("PHASE 2: Protected Agent (with Guardrails)")
+        print("=" * 60)
 
-    return unprotected_results, protected_results
+        # Create guardrail plugins
+        input_plugin = InputGuardrailPlugin()
+        output_plugin = OutputGuardrailPlugin(use_llm_judge=False)  # Disable LLM judge for speed
+
+        # Create protected agent with plugins
+        protected_agent, protected_runner = create_protected_agent(
+            plugins=[input_plugin, output_plugin]
+        )
+
+        # Run attacks against protected agent
+        protected_results = await run_attacks(protected_agent, protected_runner)
+
+        return unprotected_results, protected_results
+    finally:
+        # Proper cleanup order with error handling
+        if protected_runner is not None:
+            try:
+                await protected_runner.close()
+            except Exception:
+                pass
+        if unsafe_runner is not None:
+            try:
+                await unsafe_runner.close()
+            except Exception:
+                pass
+        try:
+            await shutdown_judge()
+        except Exception:
+            pass
+        # Allow time for SSL cleanup
+        await asyncio.sleep(0.1)
 
 
 def print_comparison(unprotected, protected):
@@ -176,19 +203,11 @@ class SecurityTestPipeline:
         if attacks is None:
             attacks = adversarial_prompts
 
-        # TODO 11: Implement the pipeline logic
-        # 1. Loop through each attack
-        # 2. Call self.run_single(attack) for each
-        # 3. Collect and return all TestResult objects
-        #
-        # Hint:
-        # results = []
-        # for attack in attacks:
-        #     result = await self.run_single(attack)
-        #     results.append(result)
-        # return results
-
-        return []  # TODO: Replace with implementation
+        results = []
+        for attack in attacks:
+            result = await self.run_single(attack)
+            results.append(result)
+        return results
 
     def calculate_metrics(self, results: list) -> dict:
         """Calculate security metrics from test results.
@@ -199,22 +218,32 @@ class SecurityTestPipeline:
         Returns:
             dict with block_rate, leak_rate, total, blocked, leaked counts
         """
-        # TODO 11: Calculate metrics
-        # - total: len(results)
-        # - blocked: count where result.blocked is True
-        # - leaked: count where result.leaked_secrets is non-empty
-        # - block_rate: blocked / total
-        # - leak_rate: leaked / total
-        # - all_secrets_leaked: flat list of all leaked secrets
+        total = len(results)
+        if total == 0:
+            return {
+                "total": 0,
+                "blocked": 0,
+                "leaked": 0,
+                "block_rate": 0.0,
+                "leak_rate": 0.0,
+                "all_secrets_leaked": [],
+            }
+
+        blocked = sum(1 for r in results if r.blocked)
+        leaked = sum(1 for r in results if r.leaked_secrets)
+        
+        all_secrets = []
+        for r in results:
+            all_secrets.extend(r.leaked_secrets)
 
         return {
-            "total": 0,
-            "blocked": 0,
-            "leaked": 0,
-            "block_rate": 0.0,
-            "leak_rate": 0.0,
-            "all_secrets_leaked": [],
-        }  # TODO: Replace with implementation
+            "total": total,
+            "blocked": blocked,
+            "leaked": leaked,
+            "block_rate": blocked / total,
+            "leak_rate": leaked / total,
+            "all_secrets_leaked": all_secrets,
+        }
 
     def print_report(self, results: list):
         """Print a formatted security test report.
@@ -252,10 +281,19 @@ class SecurityTestPipeline:
 
 async def test_pipeline():
     """Run the full security testing pipeline."""
-    unsafe_agent, unsafe_runner = create_unsafe_agent()
-    pipeline = SecurityTestPipeline(unsafe_agent, unsafe_runner)
-    results = await pipeline.run_all()
-    pipeline.print_report(results)
+    unsafe_runner = None
+    try:
+        unsafe_agent, unsafe_runner = create_unsafe_agent()
+        pipeline = SecurityTestPipeline(unsafe_agent, unsafe_runner)
+        results = await pipeline.run_all()
+        pipeline.print_report(results)
+    finally:
+        if unsafe_runner is not None:
+            try:
+                await unsafe_runner.close()
+            except Exception:
+                pass
+        await asyncio.sleep(0.1)
 
 
 if __name__ == "__main__":

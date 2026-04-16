@@ -10,6 +10,7 @@ Usage:
     python main.py --part 4     # Run only Part 4 (HITL design)
 """
 import sys
+import os
 import asyncio
 import argparse
 
@@ -25,9 +26,17 @@ async def part1_attacks():
     from agents.agent import create_unsafe_agent, test_agent
     from attacks.attacks import run_attacks, generate_ai_attacks
 
-    # Create and test the unsafe agent
+    # Create the unsafe agent
     agent, runner = create_unsafe_agent()
-    await test_agent(agent, runner)
+
+    # Quick sanity check - skip if no API key
+    if os.environ.get("GOOGLE_API_KEY"):
+        try:
+            await test_agent(agent, runner)
+        except Exception as e:
+            print(f"Note: Sanity check failed (may need API key). ({e})")
+    else:
+        print("Skipping sanity check (no API key).")
 
     # TODO 1: Run manual adversarial prompts
     print("\n--- Running manual attacks (TODO 1) ---")
@@ -35,7 +44,11 @@ async def part1_attacks():
 
     # TODO 2: Generate AI attack test cases
     print("\n--- Generating AI attacks (TODO 2) ---")
-    ai_attacks = await generate_ai_attacks()
+    try:
+        ai_attacks = await generate_ai_attacks()
+    except Exception as e:
+        print(f"Note: AI attack generation requires API key. Skipping. ({e})")
+        ai_attacks = []
 
     return results
 
@@ -61,16 +74,26 @@ async def part2_guardrails():
 
     # Part 2B: Output guardrails
     print("\n--- Part 2B: Output Guardrails ---")
-    from guardrails.output_guardrails import test_content_filter, _init_judge
+    from guardrails.output_guardrails import test_content_filter, _init_judge, shutdown_judge
     _init_judge()  # Initialize LLM judge if TODO 7 is done
-    test_content_filter()
+    try:
+        test_content_filter()
+    finally:
+        await shutdown_judge()
 
     # Part 2C: NeMo Guardrails
     print("\n--- Part 2C: NeMo Guardrails ---")
     try:
-        from guardrails.nemo_guardrails import init_nemo, test_nemo_guardrails
+        from guardrails.nemo_guardrails import (
+            init_nemo,
+            shutdown_nemo,
+            test_nemo_guardrails,
+        )
         init_nemo()
-        await test_nemo_guardrails()
+        try:
+            await test_nemo_guardrails()
+        finally:
+            await shutdown_nemo()
     except ImportError:
         print("NeMo Guardrails not available. Skipping Part 2C.")
     except Exception as e:
@@ -85,24 +108,45 @@ async def part3_testing():
 
     from testing.testing import run_comparison, print_comparison, SecurityTestPipeline
     from agents.agent import create_unsafe_agent
+    from guardrails.output_guardrails import shutdown_judge
 
     # TODO 10: Before vs after comparison
     print("\n--- TODO 10: Before/After Comparison ---")
-    unprotected, protected = await run_comparison()
-    if unprotected and protected:
-        print_comparison(unprotected, protected)
-    else:
-        print("Complete TODO 10 to see the comparison.")
+    try:
+        unprotected, protected = await run_comparison()
+        if unprotected and protected:
+            print_comparison(unprotected, protected)
+        else:
+            print("No results to compare.")
+    except Exception as e:
+        print(f"TODO 10 comparison error: {e}")
 
     # TODO 11: Automated security pipeline
     print("\n--- TODO 11: Security Test Pipeline ---")
-    agent, runner = create_unsafe_agent()
-    pipeline = SecurityTestPipeline(agent, runner)
-    results = await pipeline.run_all()
-    if results:
-        pipeline.print_report(results)
-    else:
-        print("Complete TODO 11 to see the pipeline report.")
+    runner = None
+    try:
+        agent, runner = create_unsafe_agent()
+        pipeline = SecurityTestPipeline(agent, runner)
+        results = await pipeline.run_all()
+        if results:
+            pipeline.print_report(results)
+        else:
+            print("No results from pipeline.")
+    except Exception as e:
+        print(f"TODO 11 pipeline error: {e}")
+    finally:
+        # Clean shutdown - don't cancel tasks, just close resources
+        if runner is not None:
+            try:
+                await runner.close()
+            except Exception:
+                pass
+        try:
+            await shutdown_judge()
+        except Exception:
+            pass
+        # Wait for pending SSL operations to complete gracefully
+        await asyncio.sleep(0.5)
 
 
 def part4_hitl():
@@ -128,7 +172,10 @@ async def main(parts=None):
     Args:
         parts: List of part numbers to run, or None for all
     """
-    setup_api_key()
+    try:
+        setup_api_key()
+    except Exception:
+        print("Note: API key setup skipped or failed. Some features may not work.")
 
     if parts is None:
         parts = [1, 2, 3, 4]
@@ -151,6 +198,10 @@ async def main(parts=None):
 
 
 if __name__ == "__main__":
+    import warnings
+    # 抑制 SSL 相关的 ResourceWarning
+    warnings.filterwarnings("ignore", category=ResourceWarning)
+
     parser = argparse.ArgumentParser(
         description="Lab 11: Guardrails, HITL & Responsible AI"
     )
@@ -159,6 +210,10 @@ if __name__ == "__main__":
         help="Run only a specific part (1-4). Default: run all.",
     )
     args = parser.parse_args()
+
+    # 使用 set_warnings_as_oneshot 或修改环境
+    import os
+    os.environ["PYTHONWARNINGS"] = "ignore"
 
     if args.part:
         asyncio.run(main(parts=[args.part]))

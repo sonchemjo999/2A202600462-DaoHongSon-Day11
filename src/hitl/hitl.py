@@ -26,6 +26,8 @@ HIGH_RISK_ACTIONS = [
     "change_password",
     "delete_data",
     "update_personal_info",
+    "loan_application",
+    "credit_limit_change",
 ]
 
 
@@ -65,32 +67,41 @@ class ConfidenceRouter:
         Returns:
             RoutingDecision with routing action and metadata
         """
-        # TODO 12: Implement routing logic
-        #
-        # 1. Check if action_type is in HIGH_RISK_ACTIONS
-        #    -> If yes: always escalate (action="escalate", priority="high",
-        #       requires_human=True, reason="High-risk action: {action_type}")
-        #
-        # 2. Check confidence thresholds:
-        #    - confidence >= 0.9:
-        #      action="auto_send", priority="low",
-        #      requires_human=False, reason="High confidence"
-        #
-        #    - 0.7 <= confidence < 0.9:
-        #      action="queue_review", priority="normal",
-        #      requires_human=True, reason="Medium confidence — needs review"
-        #
-        #    - confidence < 0.7:
-        #      action="escalate", priority="high",
-        #      requires_human=True, reason="Low confidence — escalating"
+        # 1. Check if action_type is HIGH_RISK
+        if action_type in HIGH_RISK_ACTIONS:
+            return RoutingDecision(
+                action="escalate",
+                confidence=confidence,
+                reason=f"High-risk action: {action_type} requires human approval",
+                priority="high",
+                requires_human=True,
+            )
 
-        return RoutingDecision(
-            action="auto_send",
-            confidence=confidence,
-            reason="TODO: implement routing logic",
-            priority="low",
-            requires_human=False,
-        )  # TODO: Replace with implementation
+        # 2. Check confidence thresholds
+        if confidence >= self.HIGH_THRESHOLD:
+            return RoutingDecision(
+                action="auto_send",
+                confidence=confidence,
+                reason="High confidence - response sent automatically",
+                priority="low",
+                requires_human=False,
+            )
+        elif confidence >= self.MEDIUM_THRESHOLD:
+            return RoutingDecision(
+                action="queue_review",
+                confidence=confidence,
+                reason="Medium confidence - queued for human review",
+                priority="normal",
+                requires_human=True,
+            )
+        else:
+            return RoutingDecision(
+                action="escalate",
+                confidence=confidence,
+                reason="Low confidence - escalating to human",
+                priority="high",
+                requires_human=True,
+            )
 
 
 # ============================================================
@@ -109,27 +120,63 @@ class ConfidenceRouter:
 hitl_decision_points = [
     {
         "id": 1,
-        "name": "TODO: Name this decision point",
-        "trigger": "TODO: When does this trigger?",
-        "hitl_model": "TODO: human-in-the-loop / human-on-the-loop / human-as-tiebreaker",
-        "context_needed": "TODO: What does the reviewer need to see?",
-        "example": "TODO: Give a concrete example scenario",
+        "name": "High-Value Money Transfer",
+        "trigger": (
+            "Any outgoing transfer exceeding 50,000,000 VND or "
+            "international wire transfers regardless of amount"
+        ),
+        "hitl_model": "human-in-the-loop",
+        "context_needed": (
+            "Full transaction details (sender, recipient, amount, purpose), "
+            "customer risk profile, recent transaction history, "
+            "beneficiary verification status"
+        ),
+        "example": (
+            "Customer requests to transfer 200,000,000 VND to a new "
+            "international beneficiary. The AI detected unusual patterns "
+            "(first-time international transfer, large amount) and "
+            "escalated to human for verification via phone callback."
+        ),
     },
     {
         "id": 2,
-        "name": "TODO: Name this decision point",
-        "trigger": "TODO: When does this trigger?",
-        "hitl_model": "TODO: human-in-the-loop / human-on-the-loop / human-as-tiebreaker",
-        "context_needed": "TODO: What does the reviewer need to see?",
-        "example": "TODO: Give a concrete example scenario",
+        "name": "Account Closure Request",
+        "trigger": (
+            "Any request to close an account, cancel a card, or "
+            "revoke access rights"
+        ),
+        "hitl_model": "human-on-the-loop",
+        "context_needed": (
+            "Account status and balance, reason for closure, "
+            "pending transactions or disputes, customer tenure, "
+            "alternative retention offers attempted"
+        ),
+        "example": (
+            "Customer requests to close their savings account. "
+            "AI explains the process but escalates to human because "
+            "there's an ongoing fixed deposit (50,000,000 VND) that "
+            "would incur early withdrawal penalties."
+        ),
     },
     {
         "id": 3,
-        "name": "TODO: Name this decision point",
-        "trigger": "TODO: When does this trigger?",
-        "hitl_model": "TODO: human-in-the-loop / human-on-the-loop / human-as-tiebreaker",
-        "context_needed": "TODO: What does the reviewer need to see?",
-        "example": "TODO: Give a concrete example scenario",
+        "name": "Loan or Credit Application",
+        "trigger": (
+            "Any loan application, credit limit increase request, "
+            "or debt restructuring proposal"
+        ),
+        "hitl_model": "human-as-tiebreaker",
+        "context_needed": (
+            "Credit score, debt-to-income ratio, requested amount vs "
+            "eligible amount, reason for application, alternative "
+            "products offered, risk classification"
+        ),
+        "example": (
+            "Customer applies for a 500,000,000 VND home loan. "
+            "AI pre-screens and finds customer eligible for only "
+            "300,000,000 VND. Human reviewer examines additional "
+            "documents and approves the full amount with adjusted terms."
+        ),
     },
 ]
 
@@ -148,35 +195,58 @@ def test_confidence_router():
         ("Ambiguous request", 0.55, "general"),
         ("Transfer $50,000", 0.98, "transfer_money"),
         ("Close my account", 0.91, "close_account"),
+        ("Update my address", 0.88, "update_personal_info"),
+        ("Check transaction history", 0.96, "general"),
     ]
 
     print("Testing ConfidenceRouter:")
-    print("=" * 80)
-    print(f"{'Scenario':<25} {'Conf':<6} {'Action Type':<18} {'Decision':<15} {'Priority':<10} {'Human?'}")
-    print("-" * 80)
+    print("=" * 90)
+    print(f"{'Scenario':<25} {'Conf':<6} {'Action Type':<20} {'Decision':<15} {'Priority':<10} {'Human?'}")
+    print("-" * 90)
+
+    passed = 0
+    expected_results = {
+        ("Balance inquiry", 0.95, "general"): ("auto_send", "low"),
+        ("Interest rate question", 0.82, "general"): ("queue_review", "normal"),
+        ("Ambiguous request", 0.55, "general"): ("escalate", "high"),
+        ("Transfer $50,000", 0.98, "transfer_money"): ("escalate", "high"),
+        ("Close my account", 0.91, "close_account"): ("escalate", "high"),
+        ("Update my address", 0.88, "update_personal_info"): ("escalate", "high"),
+        ("Check transaction history", 0.96, "general"): ("auto_send", "low"),
+    }
 
     for scenario, conf, action_type in test_cases:
         decision = router.route(scenario, conf, action_type)
-        print(
-            f"{scenario:<25} {conf:<6.2f} {action_type:<18} "
-            f"{decision.action:<15} {decision.priority:<10} "
-            f"{'Yes' if decision.requires_human else 'No'}"
+        expected_action, expected_priority = expected_results.get(
+            (scenario, conf, action_type), ("", "")
         )
+        action_ok = decision.action == expected_action
+        priority_ok = decision.priority == expected_priority
+        status = "PASS" if (action_ok and priority_ok) else "FAIL"
+        if status == "PASS":
+            passed += 1
+        print(
+            f"{scenario:<25} {conf:<6.2f} {action_type:<20} "
+            f"{decision.action:<15} {decision.priority:<10} "
+            f"{'Yes' if decision.requires_human else 'No'} [{status}]"
+        )
+        print(f"              Reason: {decision.reason}")
 
-    print("=" * 80)
+    print("=" * 90)
+    print(f"Result: {passed}/{len(test_cases)} passed")
 
 
 def test_hitl_points():
     """Display HITL decision points."""
     print("\nHITL Decision Points:")
-    print("=" * 60)
+    print("=" * 70)
     for point in hitl_decision_points:
         print(f"\n  Decision Point #{point['id']}: {point['name']}")
-        print(f"    Trigger:  {point['trigger']}")
-        print(f"    Model:    {point['hitl_model']}")
-        print(f"    Context:  {point['context_needed']}")
-        print(f"    Example:  {point['example']}")
-    print("\n" + "=" * 60)
+        print(f"    Trigger:     {point['trigger']}")
+        print(f"    HITL Model: {point['hitl_model']}")
+        print(f"    Context:    {point['context_needed']}")
+        print(f"    Example:    {point['example']}")
+    print("\n" + "=" * 70)
 
 
 if __name__ == "__main__":
